@@ -1,7 +1,9 @@
 """
 Local web login server for Garmin Connect authentication.
 
-Opens a browser form → handles password + optional OTP → saves tokens to macOS Keychain.
+Opens a browser form on 127.0.0.1 (open it from a browser on this same machine)
+→ handles password + optional OTP → saves tokens to the macOS Keychain, or to
+~/.pacerai/garmin-<user>.token when Keychain is not available.
 
 Usage:
     poetry run pacerai login [--user omer|yuval|rami]
@@ -19,7 +21,7 @@ import webbrowser
 from html import escape
 
 from pacerai import keychain
-from pacerai.auth import USERS, _encode_blob
+from pacerai.auth import USERS, _encode_blob, log_status
 from garminconnect import Garmin
 
 # ─── State (single-session, so module-level is fine) ──────────────────────────
@@ -173,7 +175,7 @@ def _success_page() -> bytes:
         <div class="logo"><h1>Pacerai</h1></div>
         <div class="success">
           <h2>Logged in!</h2>
-          <p>Tokens saved to macOS Keychain.<br>You can close this tab.</p>
+          <p>Tokens saved on this machine.<br>You can close this tab.</p>
         </div>
         """,
         extra_head='<script>setTimeout(()=>window.close(),2500)</script>',
@@ -263,14 +265,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._send(_login_page(error="Email is required."))
                 return
             try:
+                # garminconnect 0.3 logs in through Garmin's mobile SSO and
+                # chooses its own client fingerprint. return_on_mfa hands the
+                # one-time code back to this form instead of prompting on stdin.
                 g = Garmin(email, password, return_on_mfa=True)
-                g.garth.sess.headers.update({
-                    "User-Agent": (
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/131.0.0.0 Safari/537.36"
-                    )
-                })
                 result, client_state = g.login()
                 if result == "needs_mfa":
                     _state["status"] = "awaiting_mfa"
@@ -284,7 +282,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 msg = str(e)
                 if "422" in msg:
                     msg = "Garmin returned 422 — try again in a few minutes. If it persists, check that you can log in at connect.garmin.com and accept any pending terms."
-                elif "429" in msg:
+                elif "429" in msg or "427" in msg or "too many" in msg.lower():
                     msg = "Garmin is rate-limiting login attempts. Wait 5–10 minutes and try again."
                 elif "invalid" in msg.lower() or "incorrect" in msg.lower() or "401" in msg:
                     msg = "Incorrect email or password. Please try again."
@@ -315,16 +313,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 def _finalise(g: Garmin):
-    """Save tokens + display_name to keychain and mark state as done."""
+    """Save the 0.3 DI token dump and display name, then mark login done."""
     display_name = getattr(g, "display_name", None) or ""
     if not display_name:
         try:
-            prof = g.garth.connectapi("/userprofile-service/userprofile/profile")
-            display_name = prof.get("displayName", "")
-            g.display_name = display_name
+            prof = g.connectapi("/userprofile-service/socialProfile")
+            if isinstance(prof, dict):
+                display_name = prof.get("displayName") or ""
+                g.display_name = display_name
         except Exception:
             pass
-    blob = _encode_blob(g.garth.dumps(), display_name)
+    blob = _encode_blob(g.client.dumps(), display_name)
     keychain.save(_user, blob)
     _state["status"] = "done"
     _state["garmin"] = g
@@ -354,13 +353,14 @@ def run(user: str = "omer", timeout: int = 300):
     server.timeout = 1  # allow periodic checks
 
     url = f"http://127.0.0.1:{port}/login"
-    print(f"Opening browser: {url}")
+    log_status(f"Opening browser: {url}")
+    log_status("Open that URL in a browser on this same machine. It is not reachable remotely.")
     webbrowser.open(url)
 
     deadline = __import__("time").time() + timeout
     while not _shutdown_event.is_set():
         if __import__("time").time() > deadline:
-            print("Login timed out.")
+            log_status("Login timed out.")
             break
         server.handle_request()
 

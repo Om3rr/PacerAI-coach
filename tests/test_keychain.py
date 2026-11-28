@@ -1,6 +1,6 @@
 """Tests for keychain module — subprocess calls are mocked."""
 from unittest.mock import patch, MagicMock
-import subprocess
+import stat
 import pytest
 from pacerai import keychain
 
@@ -77,7 +77,11 @@ class TestKeychainDelete:
 
 
 class TestKeychainNoSecurityBinary:
-    """On non-macOS (e.g. GitHub Actions), `security` doesn't exist — must not crash."""
+    """Without the macOS `security` tool, tokens go to a user-only file."""
+
+    @pytest.fixture(autouse=True)
+    def token_dir(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(keychain, "_FILE_DIR", tmp_path / "pacerai")
 
     def test_load_returns_none(self):
         with patch("subprocess.run", side_effect=FileNotFoundError):
@@ -94,6 +98,49 @@ class TestKeychainNoSecurityBinary:
     def test_delete_does_not_raise(self):
         with patch("subprocess.run", side_effect=FileNotFoundError):
             keychain.delete("omer")
+
+    def test_file_roundtrip_and_permissions(self):
+        with patch("subprocess.run", side_effect=FileNotFoundError):
+            assert keychain.using_keychain() is False
+            keychain.save("omer", "secret-blob")
+            path = keychain._file_path("omer")
+            assert path.name == "garmin-omer.token"
+            assert path.read_text() == "secret-blob"
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+            assert keychain.load("omer") == "secret-blob"
+            assert keychain.exists("omer") is True
+            keychain.save("omer", "updated")
+            assert keychain.load("omer") == "updated"
+            keychain.delete("omer")
+            assert not path.exists()
+            keychain.delete("omer")  # silent when already gone
+            assert keychain.load("omer") is None
+            assert keychain.exists("omer") is False
+
+    def test_blank_file_is_not_a_token(self):
+        with patch("subprocess.run", side_effect=FileNotFoundError):
+            keychain._ensure_token_dir()
+            path = keychain._file_path("yuval")
+            path.write_text("   \n")
+            assert keychain.load("yuval") is None
+            assert keychain.exists("yuval") is False
+
+    def test_rejects_path_traversal_in_user(self):
+        with patch("subprocess.run", side_effect=FileNotFoundError):
+            with pytest.raises(ValueError):
+                keychain.save("../etc", "blob")
+            with pytest.raises(ValueError):
+                keychain.load("a/b")
+
+
+class TestKeychainDoesNotTouchFileWhenPresent:
+    def test_save_skips_token_file(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(keychain, "_FILE_DIR", tmp_path)
+        with patch("subprocess.run", return_value=MagicMock(returncode=0)) as mock_run:
+            keychain.save("omer", "blob")
+        assert list(tmp_path.iterdir()) == []
+        assert "add-generic-password" in mock_run.call_args[0][0]
 
 
 class TestKeychainExists:

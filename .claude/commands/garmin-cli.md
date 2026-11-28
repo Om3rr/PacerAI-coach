@@ -6,19 +6,26 @@ You have access to a battle-tested Garmin Connect CLI (`pacerai`).
 ## How to run
 
 ```bash
-poetry run pacerai <command> [--user <name>] [options]
+poetry run pacerai [--quiet] [--user <name>] <command> [options]
+# uv run pacerai ... is the same CLI
 ```
 
-Default user is **omer**. Only pass `--user` when explicitly asked to work with another user.
+Default user is **omer**. Only pass `--user` when explicitly asked to work with another user. `--user` and `--quiet` go before the command.
+
+Stdout is JSON only. The `[user] Logged in via ...` banner is on stderr. `--quiet` hides it.
 
 ---
 
 ## Authentication
 
-Tokens are stored in **macOS Keychain** (not files). Login opens a local browser form.
+Tokens are stored in the **macOS Keychain** when the `security` tool exists. Otherwise they are stored in `~/.pacerai/garmin-<user>.token` (directory `0700`, file `0600`). A headless run with nothing stored locally reads `GARMIN_TOKEN_<USER>` (for omer, `GARMIN_TOKEN_OMER`) — the same blob `export-token` prints. Never commit that blob.
+
+garminconnect 0.3 uses Garmin's mobile sign-in. A token saved by 0.2 (garth) cannot be imported; it is left in place and the command tells you to run `login` again.
+
+`login` serves a form on `127.0.0.1`. Open the URL it prints in a browser **on the same machine**. It is not reachable from another computer. The form accepts the password and, when Garmin asks, an MFA code from email or an authenticator app.
 
 ```bash
-# Login (opens browser with password + OTP form)
+# Login (local browser form, password + MFA)
 poetry run pacerai --user omer login
 poetry run pacerai --user rami login
 
@@ -27,9 +34,12 @@ poetry run pacerai --user omer login --force
 
 # Remove tokens
 poetry run pacerai --user omer logout
+
+# Print the blob for GARMIN_TOKEN_<USER>
+poetry run pacerai --user omer export-token
 ```
 
-If `get_garmin_client()` raises `RuntimeError: No valid tokens`, run the login command above.
+If `get_garmin_client()` raises `RuntimeError: No valid tokens`, run the login command above or set the env var.
 
 ---
 
@@ -57,6 +67,16 @@ poetry run pacerai activities --full
 poetry run pacerai activity 12345678
 poetry run pacerai activity 12345678 --full   # raw response
 ```
+
+### Laps
+```bash
+poetry run pacerai laps 12345678
+poetry run pacerai laps 12345678 --full   # raw get_activity_splits response
+```
+
+**Slim fields (one object per `lapDTOs` entry):** `lap, intensity_type, step_index, distance_m, duration_s, moving_duration_s, pace (M:SS/km), avg_hr, max_hr, avg_cadence, max_cadence, calories, elevation_gain_m, elevation_loss_m, avg_power, normalized_power`
+
+`pace` is elapsed time over lap distance. A rest lap with no distance has `"pace": null`.
 
 ### Delete activity
 ```bash

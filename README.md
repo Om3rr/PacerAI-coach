@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Om3rr/PacerAI-coach/actions/workflows/ci.yml/badge.svg)](https://github.com/Om3rr/PacerAI-coach/actions/workflows/ci.yml)
 [![Coverage](https://img.shields.io/badge/coverage-checked-brightgreen)](https://github.com/Om3rr/PacerAI-coach/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.13%2B-blue)](https://www.python.org/)
 
 **AI-powered Garmin Connect coaching toolkit.** Talk to Claude Code like a personal running coach — it reads your real Garmin data and responds to natural language.
 
@@ -46,13 +46,20 @@ Just start a conversation. No commands to memorize.
 
 ## Setup (One Time)
 
+Python 3.13 or newer. On a machine whose system Python is older, `uv` downloads a compatible interpreter for you.
+
 ### 1. Install
+
+**uv** (Linux, macOS, and a remote agent box):
 
 ```bash
 git clone https://github.com/Om3rr/PacerAI-coach.git
 cd PacerAI-coach
-poetry install
+uv sync
+uv run pacerai --help
 ```
+
+**poetry** still works if you already use it: `poetry install`, then `poetry run pacerai ...`. The examples below use `uv run`. Swap in `poetry run` if that is what you installed with.
 
 ### 2. Add your user
 
@@ -67,15 +74,38 @@ cp users.json.example users.json
 }
 ```
 
+`users.json` is gitignored. It only needs the email the login form should pre-fill. A name that is not in the file still works — the form asks for the email.
+
 ### 3. Log in
 
 ```bash
-poetry run pacerai login
+uv run pacerai login
 ```
 
-A browser window opens. Enter your Garmin Connect credentials. Tokens are saved to macOS Keychain — you only need to do this once.
+`login` starts a small form on `127.0.0.1` and prints the URL to stderr. **Open that URL in a browser on the same machine.** The form is bound to localhost, so a browser on your laptop cannot reach a login server that is running on a remote box (and the other way around). On a remote machine, either forward the port to your local browser or use the env-var option below.
 
-MFA supported. If your account uses two-factor authentication, you'll be prompted for the code.
+Enter your Garmin Connect credentials. **MFA is supported.** If the account uses two-factor authentication, the form asks for the one-time code from email or an authenticator app.
+
+You only need to log in once per machine. Login uses garminconnect 0.3's mobile sign-in (the old garth session is not accepted). If a previous install saved a garth token, it is left where it is and `pacerai` asks you to run `login` again; a successful login replaces it.
+
+Tokens are stored:
+
+| Machine | Where |
+|---|---|
+| macOS (the `security` tool is available) | Keychain, service `pacerai` |
+| Linux and anything else | `~/.pacerai/garmin-<user>.token` — directory mode `0700`, file mode `0600` |
+
+**No browser on this machine:** export a token from a machine that is already logged in, and pass it in the environment. The variable name is `GARMIN_TOKEN_` plus the user name in upper case (`GARMIN_TOKEN_OMER` for the default user). It is only used when nothing is stored locally.
+
+```bash
+uv run pacerai --user omer export-token
+# copy data.token_blob into GARMIN_TOKEN_OMER — never commit it
+```
+
+```bash
+export GARMIN_TOKEN_OMER='<token_blob>'
+uv run pacerai stats
+```
 
 ---
 
@@ -132,7 +162,7 @@ MFA supported. If your account uses two-factor authentication, you'll be prompte
 | yuval | Secondary athlete |
 | rami | Coached athlete |
 
-To add a new user: add them to `users.json`, run `poetry run pacerai login --user <name>`.
+To add a new user: add them to `users.json`, run `uv run pacerai login --user <name>`. `--user` and `--quiet` go before the command.
 
 ---
 
@@ -142,7 +172,7 @@ All data fetched live from Garmin Connect:
 
 | Category | What's Available |
 |---|---|
-| Activities | Recent runs, distance, pace, HR, calories |
+| Activities | Recent runs, distance, pace, HR, calories, per-lap splits |
 | Sleep | Duration, deep/REM/light, SpO2, sleep score |
 | HRV | Daily HRV, trends |
 | Heart Rate | Resting HR, daily min/max, 7-day average |
@@ -157,13 +187,16 @@ All data fetched live from Garmin Connect:
 
 ## CLI Reference (for power users)
 
-All commands: `poetry run pacerai <command> [--user <name>]`
+All commands: `uv run pacerai [--quiet] [--user <name>] <command>`
+
+Success and error results are JSON on **stdout**. The `[user] Logged in via ...` banner, and the login URL, go to **stderr**, so a caller can parse stdout without stripping a first line. `--quiet` (before the command) hides the banner.
 
 ```bash
 # Activities
 pacerai activities --limit 20
 pacerai activities --start 2026-03-01 --end 2026-03-31 --type running
 pacerai activity <id>
+pacerai laps <id>          # per-lap distance, pace, HR, intensity/step
 
 # Health metrics
 pacerai sleep
@@ -187,11 +220,12 @@ pacerai push-coaching-note --date 2026-04-07 --title "Week check-in" --body "...
 pacerai read-coaching-notes --start 2026-04-01 --end 2026-04-07
 
 # Auth
-pacerai login
+pacerai login                 # local browser form; MFA supported
 pacerai logout
+pacerai export-token          # blob for GARMIN_TOKEN_<USER>
 ```
 
-All output is JSON: `{"status":"ok","data":{...}}`.
+Stdout is JSON: `{"status":"ok","data":{...}}`.
 
 ---
 
@@ -287,10 +321,12 @@ It's scheduled for 07:00 with `RunAtLoad` as a catch-up if the Mac was off/aslee
 ## Development
 
 ```bash
-poetry install --with dev
-poetry run pytest
-poetry run pytest --cov=pacerai --cov-report=term-missing
+uv sync
+uv run pytest
+uv run pytest --cov=pacerai --cov-report=term-missing
 ```
+
+`poetry install --with dev` and `poetry run pytest` are the same suite. CI runs that on Python 3.13 and 3.14.
 
 Tests cover all pure logic (pace math, workout builder, auth tokens, keychain) without requiring Garmin credentials. The CI runs on every push and PR.
 
@@ -300,15 +336,15 @@ Tests cover all pure logic (pace math, workout builder, auth tokens, keychain) w
 
 ```
 pacerai/
-  cli.py          # 30+ CLI commands + workout schema builder
+  cli.py          # CLI commands + workout schema builder
   auth.py         # Garmin client factory, token management
-  keychain.py     # macOS Keychain integration
-  login_server.py # Browser-based login flow with MFA support
+  keychain.py     # macOS Keychain, or ~/.pacerai token file on Linux
+  login_server.py # Localhost browser login flow with MFA support
 coaching/
   skills/         # 14 coaching protocols (intake, check-in, injury, race strategy...)
   research/       # Evidence base (zone 2, carb periodization, sleep, biomechanics...)
   books/          # Training book summaries (Daniels, Hansons, Pfitzinger, 80/20...)
-tests/            # Pytest test suite (84 tests)
+tests/            # Pytest test suite
 .github/
   workflows/
     ci.yml        # CI: test + coverage on every push/PR

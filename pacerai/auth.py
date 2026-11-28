@@ -1,10 +1,27 @@
 import base64
 import json
 import os
+import sys
 from pathlib import Path
 
 from garminconnect import Garmin
 from pacerai import keychain
+
+# Diagnostic lines (the "[user] Logged in via ..." banner) go to stderr so
+# command stdout stays pure JSON. --quiet on the CLI sets this.
+_quiet = False
+
+
+def set_quiet(quiet: bool) -> None:
+    global _quiet
+    _quiet = bool(quiet)
+
+
+def log_status(msg: str) -> None:
+    """Non-JSON diagnostic. Stderr, so callers can parse stdout as JSON."""
+    if _quiet:
+        return
+    print(msg, file=sys.stderr)
 
 # Load user profiles from users.json (gitignored — contains personal emails).
 # Falls back to empty dict; unknown users can still log in via `pacerai login`.
@@ -23,22 +40,69 @@ if _USERS_FILE.exists():
         USERS[_name] = cfg
 
 
-def _encode_blob(garth_blob: str, display_name: str) -> str:
-    """Pack garth token blob + display_name into a single keychain string."""
-    payload = json.dumps({"tokens": garth_blob, "display_name": display_name})
+# Version 2 blobs wrap garminconnect 0.3 `client.dumps()` JSON
+# ({di_token, di_refresh_token, di_client_id}). Version-less blobs wrap a
+# garth.dumps() string from garminconnect 0.2 and cannot be imported.
+TOKEN_VERSION = 2
+
+# Set by get_garmin_client so main() can persist a refreshed DI token.
+_session_user: str | None = None
+_session_client: Garmin | None = None
+
+
+class LegacyGarminToken(RuntimeError):
+    """A stored blob is a garth-era token. It is left untouched."""
+
+
+def _encode_blob(token_json: str, display_name: str | None) -> str:
+    """Pack a garminconnect 0.3 token dump and display name into one string."""
+    payload = json.dumps({
+        "version": TOKEN_VERSION,
+        "tokens": token_json,
+        "display_name": display_name,
+    })
     return base64.b64encode(payload.encode()).decode()
 
 
 def _decode_blob(blob: str) -> tuple[str, str | None]:
-    """Return (garth_blob, display_name). Falls back gracefully for old blobs."""
+    """Return (token payload, display_name).
+
+    Accepts the current wrapper and the pre-0.3 wrapper
+    ({"tokens": <garth.dumps() string>, "display_name": ...}). A string that
+    is not that wrapper is returned unchanged so a bare dump still decodes.
+    """
     try:
         payload = json.loads(base64.b64decode(blob))
-        if "tokens" in payload:
+        if isinstance(payload, dict) and "tokens" in payload:
             return payload["tokens"], payload.get("display_name")
     except Exception:
         pass
-    # Old format: bare garth blob
     return blob, None
+
+
+def _is_di_token(token_payload: str) -> bool:
+    """True when the payload is a garminconnect 0.3 client.dumps() document."""
+    try:
+        data = json.loads(token_payload)
+    except Exception:
+        return False
+    return isinstance(data, dict) and bool(
+        data.get("di_token") or data.get("di_refresh_token")
+    )
+
+
+def token_kind(blob: str) -> str:
+    """'di' for a 0.3 token, 'garth' for anything this version cannot import."""
+    token_payload, _display = _decode_blob(blob)
+    return "di" if _is_di_token(token_payload) else "garth"
+
+
+def legacy_token_message(user: str) -> str:
+    return (
+        f"Saved tokens for '{user}' are in the old garth format from "
+        f"garminconnect 0.2. garminconnect 0.3 cannot import them, so they "
+        f"were left in place. Run: pacerai --user {user} login"
+    )
 
 
 def _env_token_var(user: str) -> str:
@@ -46,64 +110,115 @@ def _env_token_var(user: str) -> str:
     return f"GARMIN_TOKEN_{user.upper()}"
 
 
+def _store_label() -> str:
+    """Where save/load put tokens on this machine."""
+    if keychain.using_keychain():
+        return "Keychain"
+    return "token file"
+
+
+def _remember_client(user: str, g: Garmin) -> None:
+    global _session_user, _session_client
+    _session_user = user
+    _session_client = g
+
+
+def clear_session() -> None:
+    """Forget the client main() would persist. Called at the start of each command."""
+    global _session_user, _session_client
+    _session_user = None
+    _session_client = None
+
+
+def _client_from_di_payload(token_payload: str, display_name: str | None) -> Garmin:
+    """Restore a client from a 0.3 token dump. Does not contact Garmin."""
+    g = Garmin()
+    g.client.loads(token_payload)
+    if display_name:
+        g.display_name = display_name
+    return g
+
+
 def get_garmin_client(user: str = "omer") -> Garmin:
-    # 1. Try macOS Keychain — primary auth path for local/interactive use
+    # 1. Local token store — macOS Keychain, or ~/.pacerai on other systems.
     blob = keychain.load(user)
     if blob:
+        if token_kind(blob) == "garth":
+            # Do not delete. The next `pacerai login` overwrites it on success.
+            raise LegacyGarminToken(legacy_token_message(user))
+        token_payload, display_name = _decode_blob(blob)
         try:
-            garth_blob, display_name = _decode_blob(blob)
-            g = Garmin()
-            g.garth.loads(garth_blob)
-            if display_name:
-                g.display_name = display_name
-            print(f"[{user}] Logged in via Keychain")
+            g = _client_from_di_payload(token_payload, display_name)
+            _remember_client(user, g)
+            log_status(f"[{user}] Logged in via {_store_label()}")
             return g
         except Exception:
+            # Corrupt 0.3 blob only. A garth blob never reaches this branch.
             keychain.delete(user)
 
-    # 2. Fall back to file-based tokens (legacy migration path, known users only)
+    # 2. Fall back to a token directory from users.json (optional legacy field).
+    # garminconnect 0.3 reads garmin_tokens.json. A directory that only has
+    # garth's oauth1_token.json / oauth2_token.json cannot be converted; the
+    # library raises and those files are left on disk.
     cfg = USERS.get(user)
     if cfg and "token_store" in cfg:
         token_store = cfg["token_store"]
         try:
             g = Garmin()
-            g.login(tokenstore=token_store)  # sets g.display_name
-            new_blob = _encode_blob(g.garth.dumps(), g.display_name or "")
-            keychain.save(user, new_blob)
-            print(f"[{user}] Logged in via saved tokens (migrated to Keychain)")
+            g.login(token_store)
+            keychain.save(user, _encode_blob(g.client.dumps(), g.display_name or ""))
+            _remember_client(user, g)
+            log_status(f"[{user}] Logged in via saved tokens (migrated to {_store_label()})")
             return g
-        except Exception:
-            pass
+        except Exception as e:
+            if "garth" in str(e).lower():
+                raise LegacyGarminToken(legacy_token_message(user)) from e
 
-    # 3. Fall back to an env var token blob — no macOS Keychain in CI (e.g. GitHub
-    # Actions). Same blob format as Keychain; export it with `pacerai export-token`.
+    # 3. Fall back to an env var token blob — for CI and machines with no saved
+    # login. Same blob format as the local store; export it with `pacerai export-token`.
     env_blob = os.environ.get(_env_token_var(user))
     if env_blob:
-        garth_blob, display_name = _decode_blob(env_blob)
-        g = Garmin()
-        g.garth.loads(garth_blob)
-        if display_name:
-            g.display_name = display_name
-        print(f"[{user}] Logged in via {_env_token_var(user)}")
+        if token_kind(env_blob) == "garth":
+            raise LegacyGarminToken(
+                f"{_env_token_var(user)} is in the old garth format from "
+                f"garminconnect 0.2 and cannot be imported. "
+                f"Run: pacerai --user {user} login"
+            )
+        token_payload, display_name = _decode_blob(env_blob)
+        try:
+            g = _client_from_di_payload(token_payload, display_name)
+        except Exception as e:
+            raise RuntimeError(
+                f"{_env_token_var(user)} could not be loaded ({type(e).__name__}). "
+                f"Log in again and re-export the token."
+            ) from e
+        _remember_client(user, g)
+        log_status(f"[{user}] Logged in via {_env_token_var(user)}")
         return g
 
     raise RuntimeError(
         f"No valid tokens for '{user}'. "
-        f"Run: poetry run pacerai --user {user} login"
+        f"Run: pacerai --user {user} login"
     )
 
 
 def persist_token(user: str, g: Garmin) -> None:
-    """Re-save the (possibly refreshed) token blob back to Keychain.
+    """Re-save the (possibly refreshed) DI token blob to the local token store.
 
-    garth refreshes the OAuth2 access token lazily, on the first API call
-    after it expires — not at load time. If that refresh is never saved,
-    every new process keeps reloading the same stale blob and re-triggers
-    the OAuth1->OAuth2 exchange, which Garmin rate-limits per account.
-    No-op on non-macOS (no Keychain to write to) or if anything goes wrong.
+    garminconnect 0.3 refreshes the DI access token on use and may rotate the
+    refresh token. The refreshed dump has to be stored or the next process
+    reloads a refresh token Garmin will reject.
+    Swallows errors so a failed write never breaks the command that just
+    succeeded.
     """
     try:
-        blob = _encode_blob(g.garth.dumps(), g.display_name or "")
+        blob = _encode_blob(g.client.dumps(), getattr(g, "display_name", None) or "")
         keychain.save(user, blob)
     except Exception:
         pass
+
+
+def persist_session() -> None:
+    """Save the client opened by get_garmin_client, if any."""
+    if _session_client is not None and _session_user:
+        persist_token(_session_user, _session_client)
