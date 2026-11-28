@@ -9,26 +9,29 @@ Users are configured in `users.json` (gitignored). Use **omer by default**. Swit
 **Always use `pacerai` for any Garmin data or workout operations.** Do not write raw API code.
 
 ```bash
-# All commands — run from the project root
-poetry run pacerai [--user <name>] <command> [options]
+# All commands — run from the project root. `uv run` works the same as `poetry run`.
+poetry run pacerai [--quiet] [--user <name>] <command> [options]
 
-# Auth (tokens stored in macOS Keychain)
+# Auth: macOS Keychain, or ~/.pacerai/garmin-<user>.token (0700/0600) when
+# `security` is missing. Headless: GARMIN_TOKEN_<USER> (e.g. GARMIN_TOKEN_OMER).
+# `login` serves a form on 127.0.0.1 — open it in a browser on THIS machine. MFA works.
 poetry run pacerai login                        # browser login form
 poetry run pacerai login --force                # re-authenticate
 # Common examples
 poetry run pacerai activities --limit 5         # recent activities
 poetry run pacerai activity <id>                # single activity
+poetry run pacerai laps <id>                    # per-lap distance, pace, HR
 poetry run pacerai stats                        # today's stats
 poetry run pacerai sleep                        # last night's sleep
 poetry run pacerai workouts                     # library
 poetry run pacerai create-workout @file.json    # create from schema
 poetry run pacerai schedule <workout_id> <date> # schedule workout
 poetry run pacerai scheduled --start DATE --end DATE
-# To use another user, --user must come BEFORE the command:
+# --user and --quiet must come BEFORE the command:
 poetry run pacerai --user rami activities
 ```
 
-All output is JSON: `{"status":"ok","data":{...}}`. For the full command reference and workout JSON schema, read `.claude/commands/garmin-cli.md`.
+Stdout is JSON only: `{"status":"ok","data":{...}}`. The `[user] Logged in via ...` banner goes to stderr (`--quiet` hides it). For the full command reference and workout JSON schema, read `.claude/commands/garmin-cli.md`.
 
 ## Python Environment
 

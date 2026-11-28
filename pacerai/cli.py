@@ -2,8 +2,9 @@
 """
 Pacerai — AI-friendly Garmin Connect CLI.
 
-Every command outputs JSON: {"status":"ok","data":...} or {"status":"error","message":...}
-Run with: poetry run pacerai <command> [options]
+Every command writes JSON to stdout: {"status":"ok","data":...} or {"status":"error","message":...}
+Diagnostic lines (the login banner) go to stderr. Pass --quiet to hide them.
+Run with: uv run pacerai <command> [options]
 """
 
 import argparse
@@ -12,7 +13,14 @@ import re
 import sys
 from datetime import date, datetime
 from pathlib import Path
-from pacerai.auth import get_garmin_client
+from pacerai.auth import (
+    clear_session,
+    get_garmin_client,
+    legacy_token_message,
+    persist_session,
+    set_quiet,
+    token_kind,
+)
 
 # ─── Strength exercise catalogue ───────────────────────────────────────────────
 
@@ -62,6 +70,42 @@ def ms_to_pace(ms: float) -> str:
     total_secs = 1000.0 / ms
     m, s = divmod(int(total_secs), 60)
     return f"{m}:{s:02d}"
+
+
+def pace_min_per_km(distance_m, duration_s) -> str | None:
+    """Pace as M:SS per km from lap distance (m) and duration (s).
+
+    Seconds-per-km are rounded, matching the local laps script. None when
+    distance is missing or zero.
+    """
+    if distance_m is None or duration_s is None:
+        return None
+    try:
+        distance = float(distance_m)
+        duration = float(duration_s)
+    except (TypeError, ValueError):
+        return None
+    if distance <= 0 or duration < 0:
+        return None
+    total = round(duration / distance * 1000.0)
+    minutes, seconds = divmod(total, 60)
+    return f"{minutes}:{seconds:02d}"
+
+
+def _round_number(value):
+    if value is None:
+        return None
+    try:
+        return round(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _first_present(*values):
+    for value in values:
+        if value is not None:
+            return value
+    return None
 
 
 # ─── Activity projection ────────────────────────────────────────────────────────
@@ -282,6 +326,42 @@ def cmd_activity(args):
         ok(_slim_activity(activity))
 
 
+def _slim_lap(lap: dict, index: int) -> dict:
+    """Project one Garmin lapDTO into the fields coaches actually read."""
+    distance = lap.get("distance")
+    duration = lap.get("duration")
+    lap_index = lap.get("lapIndex")
+    return {
+        "lap": lap_index if lap_index is not None else index,
+        "intensity_type": lap.get("intensityType"),
+        "step_index": lap.get("wktStepIndex"),
+        "distance_m": _round_number(distance),
+        "duration_s": _round_number(duration),
+        "moving_duration_s": _round_number(lap.get("movingDuration")),
+        "pace": pace_min_per_km(distance, duration),
+        "avg_hr": lap.get("averageHR"),
+        "max_hr": lap.get("maxHR"),
+        "avg_cadence": _first_present(lap.get("averageRunCadence"), lap.get("averageBikeCadence")),
+        "max_cadence": _first_present(lap.get("maxRunCadence"), lap.get("maxBikeCadence")),
+        "calories": _round_number(lap.get("calories")),
+        "elevation_gain_m": _round_number(lap.get("elevationGain")),
+        "elevation_loss_m": _round_number(lap.get("elevationLoss")),
+        "avg_power": lap.get("averagePower"),
+        "normalized_power": lap.get("normalizedPower"),
+    }
+
+
+def cmd_laps(args):
+    """Per-lap data from garmin.get_activity_splits(id)['lapDTOs']."""
+    garmin = get_garmin_client(args.user)
+    splits = garmin.get_activity_splits(args.id) or {}
+    if args.full:
+        ok(splits)
+        return
+    laps = splits.get("lapDTOs") or []
+    ok([_slim_lap(lap, i) for i, lap in enumerate(laps, 1)])
+
+
 def cmd_delete_activity(args):
     garmin = get_garmin_client(args.user)
     result = garmin.delete_activity(args.id)
@@ -310,9 +390,7 @@ def cmd_rename_activity(args):
 
 def cmd_describe_activity(args):
     garmin = get_garmin_client(args.user)
-    url = f"{garmin.garmin_connect_activity}/{args.id}"
-    payload = {"activityId": args.id, "description": args.description}
-    result = garmin.garth.post("connectapi", url, json=payload, api=True)
+    garmin.set_activity_description(args.id, args.description)
     ok({"id": args.id, "description": args.description})
 
 
@@ -395,11 +473,7 @@ def cmd_list_exercises(args):
 
 def cmd_delete_workout(args):
     garmin = get_garmin_client(args.user)
-    garmin.garth.delete(
-        "connectapi",
-        f"/workout-service/workout/{args.id}",
-        api=True,
-    )
+    garmin.delete_workout(args.id)
     ok({"deleted_id": args.id})
 
 
@@ -413,12 +487,26 @@ def cmd_schedule(args):
 
 def cmd_unschedule(args):
     garmin = get_garmin_client(args.user)
-    garmin.garth.delete(
-        "connectapi",
-        f"/workout-service/schedule/{args.schedule_id}",
-        api=True,
-    )
+    garmin.unschedule_workout(args.schedule_id)
     ok({"deleted_schedule_id": args.schedule_id})
+
+
+def _calendar_service_paths(start: date, end: date) -> list[str]:
+    """Calendar-service paths covering each month that overlaps [start, end].
+
+    Garmin's `/calendar-service/year/{y}/month/{m}` endpoint uses 0-based
+    months (January is 0, December is 11). The walk itself stays in calendar
+    months so a range that crosses December requests both years.
+    """
+    paths = []
+    cur = start.replace(day=1)
+    while cur <= end:
+        paths.append(f"/calendar-service/year/{cur.year}/month/{cur.month - 1}")
+        if cur.month == 12:
+            cur = date(cur.year + 1, 1, 1)
+        else:
+            cur = date(cur.year, cur.month + 1, 1)
+    return paths
 
 
 def cmd_scheduled(args):
@@ -430,28 +518,14 @@ def cmd_scheduled(args):
     start_d = date_cls.fromisoformat(start_str)
     end_d = date_cls.fromisoformat(end_str)
 
-    # Fetch each month in range (calendar service is month-based)
+    # Fetch each month in range (calendar service is month-based, 0-indexed).
     all_items = []
-    seen_months = set()
-    cur = start_d.replace(day=1)
-    while cur <= end_d:
-        key = (cur.year, cur.month)
-        if key not in seen_months:
-            seen_months.add(key)
-            try:
-                result = garmin.garth.get(
-                    "connectapi",
-                    f"/calendar-service/year/{cur.year}/month/{cur.month}",
-                    api=True,
-                ).json()
-                all_items.extend(result.get("calendarItems", []))
-            except Exception:
-                pass  # month not available (too far future or no data)
-        # advance to next month
-        if cur.month == 12:
-            cur = cur.replace(year=cur.year + 1, month=1)
-        else:
-            cur = cur.replace(month=cur.month + 1)
+    for path in _calendar_service_paths(start_d, end_d):
+        try:
+            result = garmin.connectapi(path) or {}
+            all_items.extend(result.get("calendarItems") or [])
+        except Exception:
+            pass  # month not available (too far future or no data)
 
     # Filter to scheduled workouts in the date range
     workouts = [
@@ -646,34 +720,51 @@ def cmd_read_coaching_notes(args):
     ok(rows)
 
 
-def cmd_login(args):
-    """Open a local browser login form, authenticate, and save tokens to Keychain."""
+def _token_where() -> str:
     from pacerai import keychain as kc
+    if kc.using_keychain():
+        return "macOS Keychain"
+    return "~/.pacerai"
+
+
+def cmd_login(args):
+    """Open a local browser login form, authenticate, and save tokens."""
+    from pacerai import keychain as kc
+    where = _token_where()
     if kc.exists(args.user) and not args.force:
-        ok({"user": args.user, "message": "Already logged in (tokens in Keychain). Use --force to re-authenticate."})
-        return
+        blob = kc.load(args.user)
+        # A garth-era blob cannot authenticate. Log in again and overwrite it
+        # only after the new login succeeds.
+        if blob and token_kind(blob) == "di":
+            ok({"user": args.user, "message": f"Already logged in (tokens in {where}). Use --force to re-authenticate."})
+            return
     from pacerai import login_server
     success = login_server.run(args.user)
     if success:
-        ok({"user": args.user, "message": "Login successful. Tokens saved to Keychain."})
+        ok({"user": args.user, "message": f"Login successful. Tokens saved to {where}."})
     else:
         err(f"Login failed or timed out for user '{args.user}'.")
 
 
 def cmd_logout(args):
-    """Remove tokens from Keychain."""
+    """Remove saved tokens."""
     from pacerai import keychain as kc
     kc.delete(args.user)
-    ok({"user": args.user, "message": "Tokens removed from Keychain."})
+    ok({"user": args.user, "message": f"Tokens removed from {_token_where()}."})
 
 
 def cmd_export_token(args):
-    """Print the Keychain token blob for headless auth (e.g. GitHub Actions secrets)."""
+    """Print the saved token blob for headless auth (e.g. GARMIN_TOKEN_<USER>)."""
     from pacerai import keychain as kc
     from pacerai.auth import _env_token_var
     blob = kc.load(args.user)
     if not blob:
-        err(f"No tokens in Keychain for '{args.user}'. Run: poetry run pacerai --user {args.user} login")
+        err(
+            f"No saved tokens for '{args.user}'. "
+            f"Run: uv run pacerai --user {args.user} login"
+        )
+    if token_kind(blob) != "di":
+        err(legacy_token_message(args.user))
     ok({
         "user": args.user,
         "env_var": _env_token_var(args.user),
@@ -692,7 +783,9 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--user", "-u", default="omer",
-                   help="Garmin user profile name (default: omer). Known profiles: omer, yuval, rami. New profiles are created on first login.")
+                   help="Garmin user profile name (default: omer). Known profiles: omer, yuval, rami. New profiles are created on first login. Must come before the command.")
+    p.add_argument("--quiet", "-q", action="store_true",
+                   help="Hide the login banner and other diagnostics. JSON still goes to stdout. Must come before the command.")
 
     sub = p.add_subparsers(dest="command", required=True, title="commands")
 
@@ -710,6 +803,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("id", help="Activity ID")
     sp.add_argument("--full", action="store_true")
     sp.set_defaults(func=cmd_activity)
+
+    sp = sub.add_parser("laps", help="Per-lap distance, pace, and heart rate for an activity")
+    sp.add_argument("id", help="Activity ID")
+    sp.add_argument("--full", action="store_true", help="Return the raw splits response")
+    sp.set_defaults(func=cmd_laps)
 
     sp = sub.add_parser("delete-activity", help="Delete an activity")
     sp.add_argument("id", help="Activity ID")
@@ -854,14 +952,38 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_read_coaching_notes)
 
     # ── auth ──
-    sp = sub.add_parser("login", help="Open browser login form and save tokens to Keychain")
+    sp = sub.add_parser(
+        "login",
+        help="Log in via a local browser form and save tokens",
+        description=(
+            "Starts a login form on 127.0.0.1. Open that URL in a browser on this "
+            "same machine — it is not reachable from another computer. Garmin MFA "
+            "(email or authenticator code) is supported. Tokens are saved to the "
+            "macOS Keychain, or to ~/.pacerai/garmin-<user>.token (directory 0700, "
+            "file 0600) when Keychain is not available. For a headless machine, "
+            "set GARMIN_TOKEN_<USER> to the blob from export-token instead."
+        ),
+    )
     sp.add_argument("--force", action="store_true", help="Re-authenticate even if tokens exist")
     sp.set_defaults(func=cmd_login)
 
-    sp = sub.add_parser("logout", help="Remove tokens from Keychain")
+    sp = sub.add_parser(
+        "logout",
+        help="Remove saved Garmin tokens",
+        description="Deletes tokens from the macOS Keychain, or from ~/.pacerai/garmin-<user>.token when Keychain is not available.",
+    )
     sp.set_defaults(func=cmd_logout)
 
-    sp = sub.add_parser("export-token", help="Print the Keychain token blob for use as a GitHub Actions secret")
+    sp = sub.add_parser(
+        "export-token",
+        help="Print the saved token blob for GARMIN_TOKEN_<USER> or a CI secret",
+        description=(
+            "Prints the token stored in the macOS Keychain or in "
+            "~/.pacerai/garmin-<user>.token. Set that blob as GARMIN_TOKEN_<USER> "
+            "(user name in upper case, e.g. GARMIN_TOKEN_OMER) to authenticate on a "
+            "machine with no Keychain and no token file. Never commit the blob."
+        ),
+    )
     sp.set_defaults(func=cmd_export_token)
 
     return p
@@ -869,13 +991,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 # ─── Entry point ───────────────────────────────────────────────────────────────
 
-def main():
+def main(argv: list[str] | None = None):
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    set_quiet(bool(getattr(args, "quiet", False)))
+    clear_session()
     try:
         args.func(args)
     except Exception as e:
         err(f"{type(e).__name__}: {e}")
+    finally:
+        # DI refresh tokens rotate. Save the client this command opened.
+        persist_session()
 
 
 if __name__ == "__main__":
