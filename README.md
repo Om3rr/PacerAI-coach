@@ -4,13 +4,80 @@
 [![Python](https://img.shields.io/badge/python-3.13%2B-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Local Garmin Connect CLI and coaching toolkit. An agent (or a person) reads live Garmin data through `pacerai`, interprets it with the knowledge base in `coaching/`, and stores notes on disk. No cloud database.
+Garmin Connect coaching for runners. Connect an AI assistant to live training data, then plan, check in, and put workouts on the calendar.
+
+Two ways in:
+
+1. **Remote MCP** — recommended for most runners. Paste one URL, sign in with Garmin in the browser, and start coaching. No Python install and no terminal.
+2. **Local CLI** — for power users and local scripts. Clone this repo, run `pacerai`, and keep facts and notes on disk.
 
 Agent instructions: [`AGENTS.md`](AGENTS.md) (also [`SKILL.md`](SKILL.md)). Claude Code reads [`CLAUDE.md`](CLAUDE.md), which points at the same file.
 
-## Quick start
+PacerAI is unofficial and not affiliated with Garmin.
 
-Python 3.13+. `uv` downloads a matching interpreter if needed.
+## Quick start: Remote MCP
+
+Add this connector URL in Claude, Cursor, ChatGPT, or any MCP client that supports remote servers with OAuth:
+
+```
+https://coach.pacerai.fit/mcp
+```
+
+Then:
+
+1. Approve the connector when the assistant asks.
+2. Sign in with Garmin in the browser. MFA is supported. Type email, password, and MFA into the Garmin form. Keep those secrets out of chat.
+3. Approve `garmin:read`. Approve `garmin:write` if you want the assistant to create, schedule, or update training.
+
+Auth is OAuth 2.1 with Dynamic Client Registration (DCR) and PKCE. The server advertises `garmin:read` and `garmin:write` by default. After sign-in, ask for a check-in, a weekly plan, or a race-week review.
+
+Disconnect and wipe stored Garmin tokens plus encrypted coaching state anytime:
+
+- Browser: [https://coach.pacerai.fit/disconnect](https://coach.pacerai.fit/disconnect)
+- Assistant: call the `disconnect` MCP tool
+
+The Running Coach MCP exposes **47 tools**, **5 prompts**, and **2 resources**.
+
+### Tools
+
+**Core and advanced health / activity reads** (`garmin:read`)
+
+`recent_activities` (date ranges, offset, activity type), `activity_summary`, `activity_laps`, `activity_hr_zones`, `stats`, `sleep`, `hrv`, `heart_rate`, `body_battery`, `weight`, `training_status`, `training_readiness`, `vo2max`, `lactate_threshold`, `race_predictions`, `personal_records`, `athlete_profile`.
+
+**Workout and calendar lifecycle** (`garmin:read` / `garmin:write`)
+
+`list_workouts`, `get_workout`, `list_scheduled_workouts`, `get_scheduled_workout`, `list_exercises`, `create_workout` (running and strength, reps, exercises, `dry_run`), `update_workout`, `copy_workout`, `schedule_workout`, `reschedule_workout`, `unschedule_workout`, `delete_workout`, `apply_plan` (bulk create and schedule up to 12 workouts per call, with pacing plus `dry_run` and `confirm_token` guardrails).
+
+**Activity writes** (`garmin:write`)
+
+`rename_activity`, `describe_activity`, `create_manual_activity`, `delete_activity`.
+
+**Garmin courses** (`garmin:read` / `garmin:write`)
+
+`list_courses`, `get_course`, `upload_course_gpx`, `delete_course`.
+
+**Encrypted coaching state** (wiped on `disconnect`)
+
+`get_athlete_profile`, `save_athlete_profile`, `get_training_plan`, `save_training_plan`, `add_coaching_note`, `read_coaching_notes`, `save_weekly_checkin`, `read_weekly_checkins`.
+
+**Account**
+
+`disconnect`.
+
+### Prompts
+
+`intake`, `weekly_checkin`, `build_plan`, `race_strategy`, `injury_triage`.
+
+### Resources
+
+- `pacerai://coaching/workout-rules`
+- `pacerai://coaching/methodology`
+
+Always dry-run workout creates and `apply_plan`, then confirm before writing to Garmin. Delete workouts or activities only when asked.
+
+## Local CLI (power users)
+
+Python 3.13+. `uv` downloads a matching interpreter if needed. This path keeps athlete files under gitignored `.coaching_plans/<user>/`. There is no cloud database on the local CLI path.
 
 ```bash
 git clone https://github.com/Om3rr/PacerAI-coach.git
@@ -35,7 +102,7 @@ cp users.json.example users.json
 
 A name that is not in the file still works; the form asks for the email. Default `--user` is `me`, or the sole profile in `users.json` when one exists.
 
-## Log in
+### Log in
 
 The form binds to localhost on the machine that runs `pacerai`.
 
@@ -66,7 +133,7 @@ uv run pacerai --quiet stats
 
 `--user` and `--quiet` go **before** the command. Stdout is JSON. The login banner and `LOGIN_URL` go to stderr.
 
-## First coaching snapshot
+### First coaching snapshot
 
 ```bash
 uv run pacerai --quiet activities --limit 10
@@ -79,7 +146,7 @@ uv run pacerai --quiet race-predictions
 
 New athlete: complete `coaching/skills/client_intake_form.md` and save `.coaching_plans/me/profile.md`. Always `create-workout @file.json --dry-run` and confirm before creating or scheduling. Do not delete workouts unless asked.
 
-## CLI reference
+### CLI reference
 
 ```bash
 uv run pacerai [--quiet] [--user <name>] <command>
@@ -121,7 +188,7 @@ uv run pacerai export-token
 
 Full command list: [`.claude/commands/garmin-cli.md`](.claude/commands/garmin-cli.md).
 
-## Local memory
+### Local memory
 
 Facts and coaching notes stay on disk:
 
@@ -134,7 +201,7 @@ Facts and coaching notes stay on disk:
 
 Optional Telegram ping after a note: set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (see `.env.example`).
 
-### Daily sync (launchd, optional)
+#### Daily sync (launchd, optional)
 
 `scripts/daily_sync.sh` skips work if `last-synced` is already today, otherwise runs `sync-facts` and a headless agent session that writes a note only when something changed.
 
@@ -203,7 +270,7 @@ CI runs the suite on Python 3.13 and 3.14. Tests cover pace math, workout buildi
 ```
 pacerai/           CLI, auth, local store, login form
 coaching/          skills, research, book notes
-.coaching_plans/   gitignored athlete files
+.coaching_plans/   gitignored athlete files (local CLI)
 tests/
 AGENTS.md          instructions for every agent
 SKILL.md           short agent skill
