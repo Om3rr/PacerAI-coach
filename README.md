@@ -55,6 +55,7 @@ Useful flags: `--timeout <seconds>`, `--no-browser`, `--port <n>`, `--force`.
 **Headless / remote agent**
 
 - Forward the port: `ssh -L <port>:127.0.0.1:<port> user@host`, then open the login URL locally, or
+- If the browser cannot reach `127.0.0.1` (sandboxed browser, or the user is on a phone): keep `pacerai login --no-browser` running, start `cloudflared tunnel --url http://127.0.0.1:<port>`, and send the user `https://<random>.trycloudflare.com/login`. They type Garmin email, password, and MFA into that form. Kill `cloudflared` as soon as login succeeds. Never paste credentials or tokens in chat.
 - On a machine that is already logged in: `uv run pacerai --user me export-token`, then store `data.token_blob` as `GARMIN_TOKEN_ME` in a secret vault.
 
 Verify:

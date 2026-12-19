@@ -189,10 +189,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # suppress request logs
 
-    def _is_local_host(self) -> bool:
+    def _request_hostname(self) -> str:
         host = (self.headers.get("Host") or "").split("%")[0]
-        hostname = host.rsplit(":", 1)[0].strip("[]").lower()
-        return hostname in {"127.0.0.1", "localhost", "::1"}
+        return host.rsplit(":", 1)[0].strip("[]").lower()
+
+    def _is_allowed_host(self) -> bool:
+        """Allow loopback Hosts, plus Cloudflare Quick Tunnel public Hosts.
+
+        cloudflared forwards the browser Host (`<random>.trycloudflare.com`)
+        to this localhost server. Other Host values stay rejected so a
+        DNS-rebinding page cannot submit the form.
+        """
+        hostname = self._request_hostname()
+        if hostname in {"127.0.0.1", "localhost", "::1"}:
+            return True
+        return hostname.endswith(".trycloudflare.com") and hostname != ".trycloudflare.com"
 
     def _send(self, body: bytes, status: int = 200):
         self.send_response(status)
@@ -228,7 +239,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return bool(_csrf) and secrets.compare_digest(got, _csrf)
 
     def do_GET(self):
-        if not self._is_local_host():
+        if not self._is_allowed_host():
             self._send(b"Forbidden", 403)
             return
         path = urllib.parse.urlparse(self.path).path
@@ -246,7 +257,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send(b"Not found", 404)
 
     def do_POST(self):
-        if not self._is_local_host():
+        if not self._is_allowed_host():
             self._send(b"Forbidden", 403)
             return
         path = urllib.parse.urlparse(self.path).path

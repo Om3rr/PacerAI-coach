@@ -55,11 +55,24 @@ The login form binds to `127.0.0.1` on **this** machine. A remote browser or `We
 
 3. **If you have a desktop browser on the same machine:** open that `http://127.0.0.1:<port>/login` URL in the local desktop browser (not `WebFetch`, not a remote browser). Hand the screen to the user so they type their Garmin email, password, and MFA code directly into the form. After submit, the CLI saves the token to `~/.pacerai/garmin-me.token` (mode `0600`) or the macOS Keychain.
 
-4. **If you are headless or remote with no local desktop browser:**
+4. **If your browser cannot reach `127.0.0.1`** (sandboxed/proxy browser, or the user is on their phone):
+   - Keep `uv run pacerai --user me login --no-browser` running and read `LOGIN_URL=http://127.0.0.1:<port>/login` from stderr.
+   - Expose that local port temporarily with a zero-account Cloudflare Quick Tunnel:
+
+     ```bash
+     cloudflared tunnel --url http://127.0.0.1:<port>
+     ```
+
+     It prints a one-shot `https://<random>.trycloudflare.com` URL.
+   - Send the user `https://<random>.trycloudflare.com/login` (or open it in the browser) so they enter their Garmin email, password, and MFA directly. Never ask them to paste credentials or tokens in chat.
+   - As soon as `pacerai login` prints `Login successful`, immediately stop/kill the `cloudflared` process.
+
+5. **If you are headless or remote with no local desktop browser:**
    - SSH port-forward: `ssh -L <port>:127.0.0.1:<port> ...` and have the user open `http://127.0.0.1:<port>/login` on their own machine, **or**
+   - Cloudflare Quick Tunnel as in step 4, **or**
    - Have the user run `uv run pacerai --user me export-token` locally and store the blob in a secure environment-secret vault as `GARMIN_TOKEN_ME`. Never paste the blob in chat.
 
-5. Verify auth:
+6. Verify auth:
 
    ```bash
    uv run pacerai --quiet stats
