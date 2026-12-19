@@ -5,64 +5,64 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from pacerai.cli import _redact_secrets
-from pacerai.supabase_sync import (
-    _eq,
-    _ident,
-    _table,
-    _validate_supabase_url,
-    last_synced_date,
+from pacerai.cli import _redact_secrets, main
+from pacerai.local_store import (
+    facts_dir,
+    notes_dir,
+    push_coaching_note,
     read_facts,
+    save_facts,
+    user_dir,
+    validate_user,
 )
 from pacerai.telegram import TelegramError, send_message
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-class TestPostgrestFilterSanitization:
-    def test_eq_wraps_safe_ident(self):
-        assert _eq("omer", "user") == "eq.omer"
+@pytest.fixture
+def plans(tmp_path, monkeypatch):
+    monkeypatch.setenv("PACERAI_PLANS_DIR", str(tmp_path))
+    return tmp_path
 
-    def test_ident_rejects_filter_injection(self):
-        with pytest.raises(ValueError):
-            _ident("omer,id=eq.1", "user")
-        with pytest.raises(ValueError):
-            _ident("omer)or(user_name.eq.x", "user")
-        with pytest.raises(ValueError):
-            _ident("a/b", "user")
-        with pytest.raises(ValueError):
-            _ident("", "user")
 
-    def test_table_allowlist(self):
-        assert _table("garmin_facts") == "garmin_facts"
-        with pytest.raises(ValueError):
-            _table("pg_shadow")
+class TestLocalStoreSecurity:
+    def test_accepts_simple_user_names(self):
+        assert validate_user("me") == "me"
+        assert validate_user("alice") == "alice"
 
-    @patch.dict("os.environ", {"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_SERVICE_KEY": "k"})
-    def test_last_synced_rejects_injected_user(self):
+    def test_rejects_path_traversal_and_separators(self):
+        for bad in ("../etc", "..", ".", "a/b", "a\\b", "", "me/../alice", "foo bar"):
+            with pytest.raises(ValueError, match="Invalid user"):
+                validate_user(bad)
+
+    def test_user_dir_stays_inside_plans_root(self, plans):
+        path = user_dir("me")
+        assert path == (plans / "me").resolve()
+        assert facts_dir("me").is_relative_to(plans.resolve())
+        assert notes_dir("alice").is_relative_to(plans.resolve())
+
+    def test_save_facts_cannot_escape_via_user(self, plans):
         with pytest.raises(ValueError, match="Invalid user"):
-            last_synced_date("omer&select=*")
+            save_facts("../outside", [])
+        assert not (plans.parent / "outside").exists()
 
-    @patch.dict("os.environ", {"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_SERVICE_KEY": "k"})
-    def test_read_facts_rejects_injected_source(self):
+    def test_note_filename_cannot_escape(self, plans):
+        saved = push_coaching_note("me", "2026-04-07", "body", title="../../etc/passwd")
+        note_path = plans / "me" / "notes" / Path(saved["path"]).name
+        assert note_path.is_file()
+        assert note_path.resolve().is_relative_to((plans / "me" / "notes").resolve())
+
+    def test_read_facts_rejects_injected_source(self, plans):
         with pytest.raises(ValueError, match="Invalid source"):
-            read_facts("omer", "2026-01-01", "2026-01-02", source="sleep,user_name=eq.x")
+            read_facts("me", "2026-01-01", "2026-01-02", source="sleep,user_name=eq.x")
 
-
-class TestSupabaseUrl:
-    def test_accepts_hosted_https(self):
-        assert _validate_supabase_url("https://abcd.supabase.co/") == "https://abcd.supabase.co"
-
-    def test_accepts_localhost(self):
-        assert _validate_supabase_url("http://127.0.0.1:54321") == "http://127.0.0.1:54321"
-
-    def test_rejects_http_remote_and_ssrf_targets(self):
-        with pytest.raises(RuntimeError):
-            _validate_supabase_url("http://abcd.supabase.co")
-        with pytest.raises(RuntimeError):
-            _validate_supabase_url("https://evil.example.com")
-        with pytest.raises(RuntimeError):
-            _validate_supabase_url("https://169.254.169.254")
+    def test_cli_rejects_traversal_user(self, capsys):
+        with pytest.raises(SystemExit):
+            main(["--user", "../etc", "list-exercises"])
+        payload = __import__("json").loads(capsys.readouterr().out)
+        assert payload["status"] == "error"
+        assert "Invalid user" in payload["message"]
 
 
 class TestSecretRedaction:
@@ -92,20 +92,6 @@ class TestSecretRedaction:
 
 
 class TestRepoLockdowns:
-    def test_schema_enables_rls(self):
-        sql = (ROOT / "supabase" / "schema.sql").read_text()
-        assert "enable row level security" in sql
-        assert "revoke all on table garmin_facts" in sql
-        assert "revoke all on table coaching_notes" in sql
-
-    def test_daily_export_does_not_upload_health_json(self):
-        yml = (ROOT / ".github" / "workflows" / "daily-export.yml").read_text()
-        assert "upload-artifact" not in yml
-        assert "export/sleep.json" not in yml
-        assert "export/hrv.json" not in yml
-        assert "permissions:" in yml
-        assert "contents: read" in yml
-
     def test_ci_restricts_token_permissions(self):
         yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         assert "permissions:" in yml
@@ -114,5 +100,9 @@ class TestRepoLockdowns:
     def test_daily_sync_does_not_interpolate_into_python(self):
         script = (ROOT / "scripts" / "daily_sync.sh").read_text()
         assert "date.fromisoformat('$LAST_SYNCED')" not in script
-        assert "os.environ[\"LAST_SYNCED\"]" in script
+        assert 'os.environ["LAST_SYNCED"]' in script
         assert "print(d.get('$1'))" not in script
+
+    def test_coaching_plans_are_gitignored(self):
+        gitignore = (ROOT / ".gitignore").read_text()
+        assert ".coaching_plans/" in gitignore

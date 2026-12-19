@@ -106,7 +106,7 @@ class TestCmdScheduled:
 
         monkeypatch.setattr("pacerai.cli.get_garmin_client", lambda user: Client())
         cmd_scheduled(SimpleNamespace(
-            user="omer", start="2025-12-15", end="2026-01-10", full=False,
+            user="me", start="2025-12-15", end="2026-01-10", full=False,
         ))
         data = json.loads(capsys.readouterr().out)["data"]
         assert calls == [
@@ -135,7 +135,7 @@ class TestCmdScheduled:
 
         monkeypatch.setattr("pacerai.cli.get_garmin_client", lambda user: Client())
         cmd_scheduled(SimpleNamespace(
-            user="omer", start="2025-12-01", end="2026-01-31", full=True,
+            user="me", start="2025-12-01", end="2026-01-31", full=True,
         ))
         data = json.loads(capsys.readouterr().out)["data"]
         assert len(data) == 1

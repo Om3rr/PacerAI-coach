@@ -15,12 +15,14 @@ from datetime import date, datetime
 from pathlib import Path
 from pacerai.auth import (
     clear_session,
+    default_user,
     get_garmin_client,
     legacy_token_message,
     persist_session,
     set_quiet,
     token_kind,
 )
+from pacerai.local_store import validate_user
 
 # ─── Strength exercise catalogue ───────────────────────────────────────────────
 
@@ -658,31 +660,31 @@ def cmd_personal_records(args):
     ok(garmin.get_personal_record())
 
 
-# ─── Facts + coaching sync ──────────────────────────────────────────────────
+# ─── Facts + coaching notes (local files) ───────────────────────────────────
 
 def cmd_sync_facts(args):
-    from pacerai import supabase_sync
-    rows = supabase_sync.sync_facts(args.user, days=args.days)
+    from pacerai import local_store
+    rows = local_store.sync_facts(args.user, days=args.days)
     if args.dry_run:
         ok({"dry_run": True, "rows": rows, "row_count": len(rows)})
         return
-    n = supabase_sync.push_facts(rows)
-    ok({"rows_synced": n})
+    n = local_store.save_facts(args.user, rows)
+    ok({"rows_synced": n, "user": args.user, "store": f".coaching_plans/{args.user}/facts"})
 
 
 def cmd_read_facts(args):
-    from pacerai import supabase_sync
-    rows = supabase_sync.read_facts(args.user, args.start, args.end, source=args.source)
+    from pacerai import local_store
+    rows = local_store.read_facts(args.user, args.start, args.end, source=args.source)
     ok(rows)
 
 
 def cmd_last_synced(args):
-    from pacerai import supabase_sync
-    ok({"user": args.user, "last_fact_date": supabase_sync.last_synced_date(args.user)})
+    from pacerai import local_store
+    ok({"user": args.user, "last_fact_date": local_store.last_synced_date(args.user)})
 
 
 def cmd_push_coaching_note(args):
-    from pacerai import supabase_sync, telegram
+    from pacerai import local_store, telegram
     if args.body.startswith("@"):
         path = args.body[1:]
         try:
@@ -693,7 +695,7 @@ def cmd_push_coaching_note(args):
     else:
         body = args.body
     tags = args.tags.split(",") if args.tags else None
-    result = supabase_sync.push_coaching_note(
+    result = local_store.push_coaching_note(
         args.user,
         args.date,
         body,
@@ -715,8 +717,8 @@ def cmd_push_coaching_note(args):
 
 
 def cmd_read_coaching_notes(args):
-    from pacerai import supabase_sync
-    rows = supabase_sync.read_coaching_notes(args.user, args.start, args.end)
+    from pacerai import local_store
+    rows = local_store.read_coaching_notes(args.user, args.start, args.end)
     ok(rows)
 
 
@@ -739,7 +741,15 @@ def cmd_login(args):
             ok({"user": args.user, "message": f"Already logged in (tokens in {where}). Use --force to re-authenticate."})
             return
     from pacerai import login_server
-    success = login_server.run(args.user)
+    timeout = getattr(args, "timeout", 300)
+    open_browser = not bool(getattr(args, "no_browser", False))
+    port = getattr(args, "port", None)
+    success = login_server.run(
+        args.user,
+        timeout=timeout,
+        open_browser=open_browser,
+        port=port,
+    )
     if success:
         ok({"user": args.user, "message": f"Login successful. Tokens saved to {where}."})
     else:
@@ -782,8 +792,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Pacerai — Garmin Connect CLI. All output is JSON.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--user", "-u", default="omer",
-                   help="Garmin user profile name (default: omer). Known profiles: omer, yuval, rami. New profiles are created on first login. Must come before the command.")
+    p.add_argument("--user", "-u", default=default_user(),
+                   help="Garmin user profile name (default: me, or the sole profile in users.json). New profiles are created on first login. Must come before the command.")
     p.add_argument("--quiet", "-q", action="store_true",
                    help="Hide the login banner and other diagnostics. JSON still goes to stdout. Must come before the command.")
 
@@ -921,21 +931,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_personal_records)
 
     # ── facts + coaching sync ──
-    sp = sub.add_parser("sync-facts", help="Sync recent Garmin activity/health data to Supabase (no AI)")
+    sp = sub.add_parser("sync-facts", help="Sync recent Garmin activity/health data to local files (no AI)")
     sp.add_argument("--days", type=int, default=7, help="How many days back to sync (default: 7)")
-    sp.add_argument("--dry-run", action="store_true", help="Print rows without pushing to Supabase")
+    sp.add_argument("--dry-run", action="store_true", help="Print rows without writing local files")
     sp.set_defaults(func=cmd_sync_facts)
 
-    sp = sub.add_parser("read-facts", help="Read synced facts back from Supabase")
+    sp = sub.add_parser("read-facts", help="Read synced facts from local files")
     sp.add_argument("--start", required=True, help="YYYY-MM-DD")
     sp.add_argument("--end", required=True, help="YYYY-MM-DD")
     sp.add_argument("--source", help="Filter to one source, e.g. activity, sleep, hrv, stats, body_battery, training_status")
     sp.set_defaults(func=cmd_read_facts)
 
-    sp = sub.add_parser("last-synced", help="Most recent fact_date synced to Supabase for this user (or null if never synced)")
+    sp = sub.add_parser("last-synced", help="Most recent fact_date stored locally for this user (or null if never synced)")
     sp.set_defaults(func=cmd_last_synced)
 
-    sp = sub.add_parser("push-coaching-note", help="Save an AI-authored coaching note/recommendation to Supabase")
+    sp = sub.add_parser("push-coaching-note", help="Save an AI-authored coaching note under .coaching_plans/<user>/notes/")
     sp.add_argument("--date", required=True, help="YYYY-MM-DD this note is written for")
     sp.add_argument("--period-start", help="YYYY-MM-DD (optional, for weekly/period notes)")
     sp.add_argument("--period-end", help="YYYY-MM-DD (optional, for weekly/period notes)")
@@ -946,7 +956,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--generated-by", choices=["claude-interactive", "claude-headless", "claude-api", "manual"], default="claude-interactive")
     sp.set_defaults(func=cmd_push_coaching_note)
 
-    sp = sub.add_parser("read-coaching-notes", help="Read past coaching notes from Supabase")
+    sp = sub.add_parser("read-coaching-notes", help="Read past coaching notes from local files")
     sp.add_argument("--start", required=True, help="YYYY-MM-DD")
     sp.add_argument("--end", required=True, help="YYYY-MM-DD")
     sp.set_defaults(func=cmd_read_coaching_notes)
@@ -965,6 +975,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     sp.add_argument("--force", action="store_true", help="Re-authenticate even if tokens exist")
+    sp.add_argument("--timeout", type=int, default=300, help="Seconds to wait for the form (default: 300)")
+    sp.add_argument("--no-browser", action="store_true", help="Do not open a browser; print LOGIN_URL on stderr")
+    sp.add_argument("--port", type=int, default=None, help="Bind the login form to this localhost port")
     sp.set_defaults(func=cmd_login)
 
     sp = sub.add_parser(
@@ -980,7 +993,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Prints the token stored in the macOS Keychain or in "
             "~/.pacerai/garmin-<user>.token. Set that blob as GARMIN_TOKEN_<USER> "
-            "(user name in upper case, e.g. GARMIN_TOKEN_OMER) to authenticate on a "
+            "(user name in upper case, e.g. GARMIN_TOKEN_ME) to authenticate on a "
             "machine with no Keychain and no token file. Never commit the blob."
         ),
     )
@@ -994,6 +1007,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        args.user = validate_user(args.user)
+    except ValueError:
+        err("Invalid user")
     set_quiet(bool(getattr(args, "quiet", False)))
     clear_session()
     try:

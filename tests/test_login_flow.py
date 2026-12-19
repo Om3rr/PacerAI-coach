@@ -63,18 +63,17 @@ def _start(monkeypatch, garmin_cls):
         # Capture the URL from stderr by wrapping log_status.
         box["result"] = login_server.run("ada", timeout=5)
 
-    # The server prints the URL before it accepts connections. Patch log_status
-    # to record it and unblock the client.
-    real_log = login_server.log_status
+    # The server prints LOGIN_URL before it accepts connections. Patch the
+    # announcer to record it and unblock the client.
+    real_announce = login_server.announce_login_url
 
-    def capture(msg):
-        real_log(msg)
-        if msg.startswith("Opening browser:"):
-            box["url"] = msg.split(" ", 2)[-1]
-            box["ready"].set()
+    def capture(url):
+        real_announce(url)
+        box["url"] = url
+        box["ready"].set()
 
     box["ready"] = threading.Event()
-    monkeypatch.setattr(login_server, "log_status", capture)
+    monkeypatch.setattr(login_server, "announce_login_url", capture)
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     assert box["ready"].wait(3), "login server did not start"

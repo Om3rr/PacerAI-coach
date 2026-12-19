@@ -8,6 +8,7 @@ from pacerai.auth import (
     LegacyGarminToken,
     _decode_blob,
     _encode_blob,
+    default_user,
     get_garmin_client,
     persist_token,
     set_quiet,
@@ -15,10 +16,22 @@ from pacerai.auth import (
 )
 
 
+class TestDefaultUser:
+    def test_falls_back_to_me_when_users_json_is_missing_or_multi(self, monkeypatch):
+        monkeypatch.setattr("pacerai.auth.USERS", {})
+        assert default_user() == "me"
+        monkeypatch.setattr("pacerai.auth.USERS", {"alice": {}, "bob": {}})
+        assert default_user() == "me"
+
+    def test_uses_the_sole_users_json_profile(self, monkeypatch):
+        monkeypatch.setattr("pacerai.auth.USERS", {"alice": {"email": "alice@example.com"}})
+        assert default_user() == "alice"
+
+
 class TestEncodeBlob:
     def test_roundtrip(self):
         garth = '{"some": "token_data"}'
-        display = "Omer S"
+        display = "Ada Lovelace"
         blob = _encode_blob(garth, display)
         decoded_garth, decoded_display = _decode_blob(blob)
         assert decoded_garth == garth
@@ -54,11 +67,11 @@ class TestEncodeBlob:
 
 class TestDecodeBlob:
     def test_new_format(self):
-        payload = json.dumps({"tokens": "abc123", "display_name": "Yuval"})
+        payload = json.dumps({"tokens": "abc123", "display_name": "Alice"})
         blob = base64.b64encode(payload.encode()).decode()
         garth, display = _decode_blob(blob)
         assert garth == "abc123"
-        assert display == "Yuval"
+        assert display == "Alice"
 
     def test_old_format_fallback(self):
         # Old format: blob is just a raw garth token string (not JSON-wrapped)
@@ -93,15 +106,15 @@ class TestPersistToken:
         })
         g = MagicMock()
         g.client.dumps.return_value = dumped
-        g.display_name = "Omer S"
+        g.display_name = "Ada Lovelace"
         with patch("pacerai.auth.keychain.save") as mock_save:
-            persist_token("omer", g)
+            persist_token("me", g)
         mock_save.assert_called_once()
         user_arg, blob_arg = mock_save.call_args[0]
-        assert user_arg == "omer"
+        assert user_arg == "me"
         token_payload, display = _decode_blob(blob_arg)
         assert token_payload == dumped
-        assert display == "Omer S"
+        assert display == "Ada Lovelace"
         assert token_kind(blob_arg) == "di"
         wrapped = json.loads(base64.b64decode(blob_arg))
         assert wrapped["version"] == TOKEN_VERSION
@@ -109,16 +122,16 @@ class TestPersistToken:
     def test_does_not_raise_if_save_fails(self):
         g = MagicMock()
         g.client.dumps.return_value = "{}"
-        g.display_name = "Omer S"
+        g.display_name = "Ada Lovelace"
         with patch("pacerai.auth.keychain.save", side_effect=Exception("no keychain")):
-            persist_token("omer", g)  # should not raise
+            persist_token("me", g)  # should not raise
 
     def test_handles_missing_display_name(self):
         g = MagicMock()
         g.client.dumps.return_value = "{}"
         g.display_name = None
         with patch("pacerai.auth.keychain.save") as mock_save:
-            persist_token("omer", g)
+            persist_token("me", g)
         _, blob_arg = mock_save.call_args[0]
         _, display = _decode_blob(blob_arg)
         assert display == ""
@@ -132,7 +145,7 @@ def _di(token: str = "access", refresh: str = "refresh") -> str:
     })
 
 
-def _garth_blob(display: str = "Omer") -> str:
+def _garth_blob(display: str = "Ada") -> str:
     """Pre-0.3 wrapper: base64 JSON {tokens: garth.dumps(), display_name}."""
     garth_dump = json.dumps({"oauth1_token": "o1", "oauth2_token": "o2"})
     raw = json.dumps({"tokens": garth_dump, "display_name": display})
@@ -171,31 +184,31 @@ class TestGetGarminClientDiagnostics:
 
     def test_keychain_banner_goes_to_stderr(self, monkeypatch, capsys):
         token = _di("garth-blob")
-        blob = _encode_blob(token, "Omer")
+        blob = _encode_blob(token, "Ada")
         self._patch_client(monkeypatch, blob)
         monkeypatch.setattr("pacerai.auth.keychain.using_keychain", lambda: True)
-        client = get_garmin_client("omer")
+        client = get_garmin_client("me")
         out, err = capsys.readouterr()
         assert out == ""
-        assert err.strip() == "[omer] Logged in via Keychain"
+        assert err.strip() == "[me] Logged in via Keychain"
         assert client.client.payload == token
-        assert client.display_name == "Omer"
+        assert client.display_name == "Ada"
 
     def test_token_file_banner_names_the_file_store(self, monkeypatch, capsys):
-        blob = _encode_blob(_di(), "Omer")
+        blob = _encode_blob(_di(), "Ada")
         self._patch_client(monkeypatch, blob)
         monkeypatch.setattr("pacerai.auth.keychain.using_keychain", lambda: False)
-        get_garmin_client("omer")
+        get_garmin_client("me")
         out, err = capsys.readouterr()
         assert out == ""
-        assert err.strip() == "[omer] Logged in via token file"
+        assert err.strip() == "[me] Logged in via token file"
 
     def test_quiet_suppresses_banner(self, monkeypatch, capsys):
-        blob = _encode_blob(_di(), "Omer")
+        blob = _encode_blob(_di(), "Ada")
         self._patch_client(monkeypatch, blob)
         monkeypatch.setattr("pacerai.auth.keychain.using_keychain", lambda: True)
         set_quiet(True)
-        get_garmin_client("omer")
+        get_garmin_client("me")
         out, err = capsys.readouterr()
         assert out == ""
         assert err == ""
@@ -205,21 +218,21 @@ class TestGetGarminClientDiagnostics:
         monkeypatch.setattr("pacerai.auth.USERS", {})
         monkeypatch.setattr("pacerai.auth.Garmin", _FakeGarmin)
         token = _di("from-env")
-        monkeypatch.setenv("GARMIN_TOKEN_RAMI", _encode_blob(token, "Rami"))
-        client = get_garmin_client("rami")
+        monkeypatch.setenv("GARMIN_TOKEN_ALICE", _encode_blob(token, "Alice"))
+        client = get_garmin_client("alice")
         out, err = capsys.readouterr()
         assert out == ""
-        assert "GARMIN_TOKEN_RAMI" in err
+        assert "GARMIN_TOKEN_ALICE" in err
         assert client.client.payload == token
-        assert client.display_name == "Rami"
+        assert client.display_name == "Alice"
 
     def test_env_var_is_not_used_when_local_token_exists(self, monkeypatch, capsys):
-        local = _encode_blob(_di("from-file"), "Omer")
+        local = _encode_blob(_di("from-file"), "Ada")
         monkeypatch.setattr("pacerai.auth.keychain.load", lambda user: local)
         monkeypatch.setattr("pacerai.auth.keychain.using_keychain", lambda: False)
         monkeypatch.setattr("pacerai.auth.Garmin", _FakeGarmin)
-        monkeypatch.setenv("GARMIN_TOKEN_OMER", _encode_blob(_di("from-env"), "Other"))
-        client = get_garmin_client("omer")
+        monkeypatch.setenv("GARMIN_TOKEN_ME", _encode_blob(_di("from-env"), "Other"))
+        client = get_garmin_client("me")
         capsys.readouterr()
         assert json.loads(client.client.payload)["di_token"] == "from-file"
 
@@ -227,7 +240,7 @@ class TestGetGarminClientDiagnostics:
 class TestLegacyGarthTokens:
     def test_kind_detects_garth_wrapper_and_di_wrapper(self):
         assert token_kind(_garth_blob()) == "garth"
-        assert token_kind(_encode_blob(_di(), "Omer")) == "di"
+        assert token_kind(_encode_blob(_di(), "Ada")) == "di"
 
     def test_real_library_leaves_a_garth_token_directory_in_place(self, tmp_path):
         from garminconnect import Garmin
@@ -260,21 +273,21 @@ class TestLegacyGarthTokens:
         monkeypatch.setattr(keychain, "_has_keychain", lambda: False)
         monkeypatch.setattr("pacerai.auth.USERS", {})
         blob = _garth_blob()
-        keychain.save("omer", blob)
-        path = keychain._file_path("omer")
+        keychain.save("me", blob)
+        path = keychain._file_path("me")
         with pytest.raises(LegacyGarminToken, match="left in place"):
-            get_garmin_client("omer")
+            get_garmin_client("me")
         assert path.read_text() == blob
-        with pytest.raises(LegacyGarminToken, match="pacerai --user omer login"):
-            get_garmin_client("omer")
+        with pytest.raises(LegacyGarminToken, match="pacerai --user me login"):
+            get_garmin_client("me")
         assert path.read_text() == blob
 
     def test_env_garth_blob_is_rejected(self, monkeypatch):
         monkeypatch.setattr("pacerai.auth.keychain.load", lambda user: None)
         monkeypatch.setattr("pacerai.auth.USERS", {})
-        monkeypatch.setenv("GARMIN_TOKEN_OMER", _garth_blob())
-        with pytest.raises(LegacyGarminToken, match="GARMIN_TOKEN_OMER"):
-            get_garmin_client("omer")
+        monkeypatch.setenv("GARMIN_TOKEN_ME", _garth_blob())
+        with pytest.raises(LegacyGarminToken, match="GARMIN_TOKEN_ME"):
+            get_garmin_client("me")
 
     def test_login_replaces_a_garth_blob_without_requiring_force(self, tmp_path, monkeypatch, capsys):
         from types import SimpleNamespace
@@ -284,19 +297,19 @@ class TestLegacyGarthTokens:
 
         monkeypatch.setattr(keychain, "_FILE_DIR", tmp_path)
         monkeypatch.setattr(keychain, "_has_keychain", lambda: False)
-        keychain.save("omer", _garth_blob())
+        keychain.save("me", _garth_blob())
         called = {}
 
-        def fake_run(user):
+        def fake_run(user, timeout=300, open_browser=True, port=None):
             called["user"] = user
             return False
 
         monkeypatch.setattr("pacerai.login_server.run", fake_run)
         with pytest.raises(SystemExit):
-            cmd_login(SimpleNamespace(user="omer", force=False))
-        assert called["user"] == "omer"
+            cmd_login(SimpleNamespace(user="me", force=False))
+        assert called["user"] == "me"
         # Failed login must not delete the old blob.
-        assert keychain.load("omer") == _garth_blob()
+        assert keychain.load("me") == _garth_blob()
 
     def test_login_skips_when_a_di_token_is_already_stored(self, tmp_path, monkeypatch, capsys):
         from types import SimpleNamespace
@@ -306,13 +319,13 @@ class TestLegacyGarthTokens:
 
         monkeypatch.setattr(keychain, "_FILE_DIR", tmp_path)
         monkeypatch.setattr(keychain, "_has_keychain", lambda: False)
-        keychain.save("omer", _encode_blob(_di(), "Omer"))
+        keychain.save("me", _encode_blob(_di(), "Ada"))
 
-        def fail_run(user):
+        def fail_run(user, timeout=300, open_browser=True, port=None):
             raise AssertionError("should not open the login form")
 
         monkeypatch.setattr("pacerai.login_server.run", fail_run)
-        cmd_login(SimpleNamespace(user="omer", force=False))
+        cmd_login(SimpleNamespace(user="me", force=False))
         message = json.loads(capsys.readouterr().out)["data"]["message"]
         assert "Already logged in" in message
 
@@ -329,8 +342,8 @@ class TestLegacyGarthTokens:
                 self.client.loads = lambda payload: (_ for _ in ()).throw(RuntimeError("bad"))
 
         monkeypatch.setattr("pacerai.auth.Garmin", Rejecting)
-        keychain.save("omer", _encode_blob(_di(), "Omer"))
-        path = keychain._file_path("omer")
+        keychain.save("me", _encode_blob(_di(), "Ada"))
+        path = keychain._file_path("me")
         with pytest.raises(RuntimeError, match="No valid tokens"):
-            get_garmin_client("omer")
+            get_garmin_client("me")
         assert not path.exists()

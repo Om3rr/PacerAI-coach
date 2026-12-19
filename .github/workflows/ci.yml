@@ -21,32 +21,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
-          allow-prereleases: true
-
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          virtualenvs-create: true
-          virtualenvs-in-project: true
-
-      - name: Cache virtualenv
-        uses: actions/cache@v4
-        with:
-          path: .venv
-          key: venv-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('poetry.lock') }}
-          restore-keys: |
-            venv-${{ runner.os }}-${{ matrix.python-version }}-
+          enable-cache: true
 
       - name: Install dependencies
-        run: poetry install --with dev
+        run: uv sync --group dev
+
+      - name: Check lockfile
+        run: uv lock --check
 
       - name: Run tests with coverage
         run: |
-          poetry run pytest \
+          uv run pytest \
             --cov=pacerai \
             --cov-report=term-missing \
             --cov-report=xml \
@@ -64,4 +53,4 @@ jobs:
       - name: Coverage summary
         # Pure logic coverage (pace, workout builder, auth, keychain).
         # CLI command handlers require real Garmin auth and are excluded from the threshold.
-        run: poetry run coverage report --fail-under=35
+        run: uv run coverage report --fail-under=35

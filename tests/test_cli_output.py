@@ -17,7 +17,7 @@ def _auth(monkeypatch):
     })
     monkeypatch.setattr(
         "pacerai.auth.keychain.load",
-        lambda user: _encode_blob(token, "Omer"),
+        lambda user: _encode_blob(token, "Ada"),
     )
     monkeypatch.setattr("pacerai.auth.keychain.using_keychain", lambda: True)
 
@@ -45,11 +45,11 @@ class TestStdoutIsJson:
         assert payload["status"] == "ok"
         assert payload["data"][0]["distance"] == "5k"
         assert "Logged in via" not in out
-        assert err.strip() == "[omer] Logged in via Keychain"
+        assert err.strip() == "[me] Logged in via Keychain"
 
     def test_quiet_suppresses_the_banner(self, monkeypatch, capsys):
         _auth(monkeypatch)
-        main(["--user", "omer", "--quiet", "personal-records"])
+        main(["--user", "me", "--quiet", "personal-records"])
         out, err = capsys.readouterr()
         assert json.loads(out)["status"] == "ok"
         assert err == ""

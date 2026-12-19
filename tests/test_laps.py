@@ -98,7 +98,7 @@ class TestCmdLaps:
                 return splits
 
         monkeypatch.setattr("pacerai.cli.get_garmin_client", lambda user: Client())
-        cmd_laps(SimpleNamespace(user="omer", id="999", full=full))
+        cmd_laps(SimpleNamespace(user="me", id="999", full=full))
         return json.loads(capsys.readouterr().out)
 
     def test_returns_projected_laps(self, monkeypatch, capsys):
