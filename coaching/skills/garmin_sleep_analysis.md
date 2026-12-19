@@ -16,7 +16,7 @@ This skill enables a **nutrition and training coach** (human or AI) to:
 
 **Project context**
 
-- Run from the project root using `poetry run python3`.
+- Run from the project root using `uv run python3`.
 - Authenticated client: `from pacerai.auth import get_garmin_client` then `garmin = get_garmin_client()` (use `get_garmin_client("username")` for other users only when explicitly requested).
 - Sleep payload: `garmin.get_sleep_data("YYYY-MM-DD")` (string date in local/Garmin convention for that account).
 
@@ -24,13 +24,13 @@ This skill enables a **nutrition and training coach** (human or AI) to:
 
 ## 2. How to Fetch Sleep Data
 
-Run from the **garminus project root** (or ensure `main` is importable on `PYTHONPATH`).
+Run from the **PacerAI-coach project root** (or ensure `pacerai` is importable on `PYTHONPATH`).
 
 ### Single date
 
 ```python
 from datetime import date
-from main import get_garmin_client
+from pacerai.auth import get_garmin_client
 
 garmin = get_garmin_client()
 target = "2025-03-15"  # or date.today().isoformat()
@@ -46,7 +46,7 @@ else:
 
 ```python
 from datetime import date, timedelta
-from main import get_garmin_client
+from pacerai.auth import get_garmin_client
 
 garmin = get_garmin_client()
 end = date.today()

@@ -63,18 +63,17 @@ def _start(monkeypatch, garmin_cls):
         # Capture the URL from stderr by wrapping log_status.
         box["result"] = login_server.run("ada", timeout=5)
 
-    # The server prints the URL before it accepts connections. Patch log_status
-    # to record it and unblock the client.
-    real_log = login_server.log_status
+    # The server prints LOGIN_URL before it accepts connections. Patch the
+    # announcer to record it and unblock the client.
+    real_announce = login_server.announce_login_url
 
-    def capture(msg):
-        real_log(msg)
-        if msg.startswith("Opening browser:"):
-            box["url"] = msg.split(" ", 2)[-1]
-            box["ready"].set()
+    def capture(url):
+        real_announce(url)
+        box["url"] = url
+        box["ready"].set()
 
     box["ready"] = threading.Event()
-    monkeypatch.setattr(login_server, "log_status", capture)
+    monkeypatch.setattr(login_server, "announce_login_url", capture)
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     assert box["ready"].wait(3), "login server did not start"
@@ -124,6 +123,7 @@ def test_mfa_login_saves_a_di_token(monkeypatch, tmp_path):
         "password": "secret",
     })
     otp = urllib.request.urlopen(base + "/otp", timeout=3).read().decode()
+    assert 'action="/otp"' in otp
     _post(base + "/otp", {"csrf": _csrf(otp), "otp": "123456"})
     box["thread"].join(3)
 
@@ -140,6 +140,81 @@ def test_mfa_login_saves_a_di_token(monkeypatch, tmp_path):
     assert json.loads(payload)["di_refresh_token"] == "refresh-token"
     assert display == "Ada"
     assert box["result"] is True
+
+
+def _http(port: int, method: str, path: str, host: str, body: bytes | None = None, headers: dict | None = None):
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    hdrs = {"Host": host}
+    if headers:
+        hdrs.update(headers)
+    conn.request(method, path, body=body, headers=hdrs)
+    response = conn.getresponse()
+    payload = response.read()
+    status = response.status
+    location = response.getheader("Location")
+    conn.close()
+    return status, location, payload
+
+
+def test_trycloudflare_host_can_load_and_submit_the_form(monkeypatch, tmp_path):
+    """Quick Tunnel forwards Host: <random>.trycloudflare.com to localhost."""
+    monkeypatch.setattr(keychain, "_FILE_DIR", tmp_path)
+    monkeypatch.setattr(keychain, "_has_keychain", lambda: False)
+
+    class NoMfa(_Garmin):
+        def login(self):
+            self.display_name = "Ada"
+            return None, None
+
+    box = _start(monkeypatch, NoMfa)
+    port = int(urllib.parse.urlparse(box["url"]).port)
+    tunnel_host = "demo.trycloudflare.com"
+
+    status, _, page = _http(port, "GET", "/login", tunnel_host)
+    assert status == 200
+    html = page.decode()
+    assert 'action="/login"' in html
+    assert "http://127.0.0.1" not in html
+
+    form = urllib.parse.urlencode({
+        "csrf": _csrf(html),
+        "email": "ada@example.com",
+        "password": "secret",
+    }).encode()
+    status, location, _ = _http(
+        port,
+        "POST",
+        "/login",
+        tunnel_host,
+        body=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert status in (302, 303)
+    assert location == "/success"
+
+    status, _, _ = _http(port, "GET", "/success", tunnel_host)
+    assert status == 200
+    box["thread"].join(3)
+    assert box["result"] is True
+    assert token_kind(keychain.load("ada")) == "di"
+
+
+def test_unknown_host_header_is_rejected(monkeypatch, tmp_path):
+    monkeypatch.setattr(keychain, "_FILE_DIR", tmp_path)
+    monkeypatch.setattr(keychain, "_has_keychain", lambda: False)
+    box = _start(monkeypatch, _Garmin)
+    port = int(urllib.parse.urlparse(box["url"]).port)
+    status, _, body = _http(port, "GET", "/login", "evil.example")
+    assert status == 403
+    assert body == b"Forbidden"
+    status, _, body = _http(port, "GET", "/login", "demo.trycloudflare.com.evil.example")
+    assert status == 403
+    assert body == b"Forbidden"
+    # Unblock the login thread so the process does not linger.
+    login_server._shutdown_event.set()
+    box["thread"].join(3)
 
 
 def test_login_without_mfa_still_saves(monkeypatch, tmp_path):

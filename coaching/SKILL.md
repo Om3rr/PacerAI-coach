@@ -73,7 +73,7 @@ Ready-to-execute tools. Use these directly with clients.
 
 ## Live Data Access
 
-The project connects to Garmin Connect. Run Python using `poetry run python3` from the project root.
+The project connects to Garmin Connect. Prefer the `pacerai` CLI (`uv run pacerai ...`). If you must call Python, use `uv run python3` from the project root.
 
 ### Sleep Data
 ```python

@@ -6,7 +6,7 @@ Opens a browser form on 127.0.0.1 (open it from a browser on this same machine)
 ~/.pacerai/garmin-<user>.token when Keychain is not available.
 
 Usage:
-    poetry run pacerai login [--user omer|yuval|rami]
+    uv run pacerai --user me login --no-browser
 """
 
 import http.server
@@ -33,7 +33,7 @@ _state = {
     "client_state": None,
 }
 _shutdown_event = threading.Event()
-_user: str = "omer"
+_user: str = "me"
 _csrf: str = ""
 _MAX_POST_BYTES = 64 * 1024
 
@@ -189,10 +189,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # suppress request logs
 
-    def _is_local_host(self) -> bool:
+    def _request_hostname(self) -> str:
         host = (self.headers.get("Host") or "").split("%")[0]
-        hostname = host.rsplit(":", 1)[0].strip("[]").lower()
-        return hostname in {"127.0.0.1", "localhost", "::1"}
+        return host.rsplit(":", 1)[0].strip("[]").lower()
+
+    def _is_allowed_host(self) -> bool:
+        """Allow loopback Hosts, plus Cloudflare Quick Tunnel public Hosts.
+
+        cloudflared forwards the browser Host (`<random>.trycloudflare.com`)
+        to this localhost server. Other Host values stay rejected so a
+        DNS-rebinding page cannot submit the form.
+        """
+        hostname = self._request_hostname()
+        if hostname in {"127.0.0.1", "localhost", "::1"}:
+            return True
+        return hostname.endswith(".trycloudflare.com") and hostname != ".trycloudflare.com"
 
     def _send(self, body: bytes, status: int = 200):
         self.send_response(status)
@@ -228,7 +239,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return bool(_csrf) and secrets.compare_digest(got, _csrf)
 
     def do_GET(self):
-        if not self._is_local_host():
+        if not self._is_allowed_host():
             self._send(b"Forbidden", 403)
             return
         path = urllib.parse.urlparse(self.path).path
@@ -246,7 +257,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send(b"Not found", 404)
 
     def do_POST(self):
-        if not self._is_local_host():
+        if not self._is_allowed_host():
             self._send(b"Forbidden", 403)
             return
         path = urllib.parse.urlparse(self.path).path
@@ -331,8 +342,19 @@ def _finalise(g: Garmin):
 
 # ─── Entry point ──────────────────────────────────────────────────────────────
 
-def run(user: str = "omer", timeout: int = 300):
-    """Start the login server, open browser, block until done or timeout."""
+def announce_login_url(url: str) -> None:
+    """Always print the machine-readable URL, even under --quiet."""
+    print(f"LOGIN_URL={url}", file=sys.stderr, flush=True)
+
+
+def run(
+    user: str = "me",
+    timeout: int = 300,
+    *,
+    open_browser: bool = True,
+    port: int | None = None,
+):
+    """Start the login server, optionally open a browser, block until done or timeout."""
     global _user, _shutdown_event, _csrf
     _user = user
     _csrf = secrets.token_urlsafe(32)
@@ -344,18 +366,27 @@ def run(user: str = "omer", timeout: int = 300):
     })
     _shutdown_event = threading.Event()  # reset for re-use
 
-    # Pick a free port
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    if timeout is None or int(timeout) <= 0:
+        raise ValueError("timeout must be a positive number of seconds")
+    timeout = int(timeout)
+
+    if port is None:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+    else:
+        port = int(port)
+        if port < 1 or port > 65535:
+            raise ValueError("port must be between 1 and 65535")
 
     server = http.server.HTTPServer(("127.0.0.1", port), _Handler)
     server.timeout = 1  # allow periodic checks
 
     url = f"http://127.0.0.1:{port}/login"
-    log_status(f"Opening browser: {url}")
-    log_status("Open that URL in a browser on this same machine. It is not reachable remotely.")
-    webbrowser.open(url)
+    announce_login_url(url)
+    log_status(f"Open {url} in a browser on this same machine. It is not reachable remotely.")
+    if open_browser:
+        webbrowser.open(url)
 
     deadline = __import__("time").time() + timeout
     while not _shutdown_event.is_set():

@@ -1,16 +1,14 @@
 ---
 name: garmin-sync
-description: Read and write Garmin facts + coaching notes in Supabase so coaching sessions have memory across time. Use at the start of a coaching session to load prior context, and after producing an interpretation/recommendation to persist it.
+description: Read and write Garmin facts + coaching notes in local files so coaching sessions have memory across time. Use at the start of a coaching session to load prior context, and after producing an interpretation/recommendation to persist it.
 ---
 
 ## What this skill does
 
-Pacerai stores two kinds of data in Supabase, kept deliberately separate:
+Pacerai stores two kinds of data on disk under `.coaching_plans/<user>/`, kept deliberately separate:
 
-- **Facts** (`garmin_facts` table) — raw Garmin data (activities, sleep, HRV, stats, body battery, training status), flattened into sparse `(user, date, source, metric_key, value)` rows. Pure code transformation, **no AI involved**. Safe to run unattended later (e.g. a scheduled job).
-- **Coaching notes** (`coaching_notes` table) — dated interpretations/recommendations. **Always AI-authored** — Claude reads the facts, reasons about them, writes the note. The sync commands themselves never generate interpretation text.
-
-This separation means facts can be kept fresh by a dumb scheduled job with no AI access, while the actual coaching judgment always comes from a model reading the facts — interactively in a chat session (`--generated-by claude-interactive`, the default) or from the daily headless job (`--generated-by claude-headless`, see below).
+- **Facts** (`facts/YYYY-MM-DD.json`) — raw Garmin data (activities, sleep, HRV, stats, body battery, training status, weight), flattened into sparse `(user, date, source, metric_key, value)` rows. Pure code transformation, **no AI involved**.
+- **Coaching notes** (`notes/*.md`) — dated interpretations/recommendations. **Always AI-authored** — the agent reads the facts, reasons about them, writes the note. The sync commands themselves never generate interpretation text.
 
 ## When to use
 
@@ -20,35 +18,35 @@ This separation means facts can be kept fresh by a dumb scheduled job with no AI
 
 ## Commands
 
-All run via `poetry run pacerai [--user <name>] <command>`. Output is JSON: `{"status":"ok","data":...}`.
+All run via `uv run pacerai [--user <name>] <command>`. Output is JSON: `{"status":"ok","data":...}`.
 
 ```bash
-# Deterministic, no AI — pull recent Garmin data into garmin_facts
-pacerai sync-facts --days 7
-pacerai sync-facts --days 7 --dry-run     # inspect rows without writing
+# Deterministic, no AI — pull recent Garmin data into local fact files
+uv run pacerai sync-facts --days 7
+uv run pacerai sync-facts --days 7 --dry-run     # inspect rows without writing
 
-# Read facts back (use this instead of re-fetching from Garmin when recent data already synced)
-pacerai read-facts --start 2026-04-01 --end 2026-04-07
-pacerai read-facts --start 2026-04-01 --end 2026-04-07 --source sleep
+# Read facts back
+uv run pacerai read-facts --start 2026-04-01 --end 2026-04-07
+uv run pacerai read-facts --start 2026-04-01 --end 2026-04-07 --source sleep
 
-# Persist an interpretation you (Claude) just wrote
-pacerai push-coaching-note --date 2026-04-07 \
+# Persist an interpretation you just wrote
+uv run pacerai push-coaching-note --date 2026-04-07 \
   --title "Week check-in" \
   --body "Aerobic HR trending down at same pace — good sign. Sleep debt building, ease Thursday's intervals." \
   --tags recovery,pacing
 
 # Read back prior coaching context
-pacerai read-coaching-notes --start 2026-04-01 --end 2026-04-07
+uv run pacerai read-coaching-notes --start 2026-04-01 --end 2026-04-07
 
 # Most recent synced date (used by the daily job's dedup check)
-pacerai last-synced
+uv run pacerai last-synced
 ```
 
 `--body` also accepts `@filepath` for longer notes.
 
-## Facts schema reference
+Default `--user` is `me`. `.coaching_plans/` is gitignored.
 
-`garmin_facts` sources and their `metric_key`s (all sparse — new keys never require a migration):
+## Facts schema reference
 
 | source | metric_key examples |
 |---|---|
@@ -60,20 +58,14 @@ pacerai last-synced
 | `training_status` | `vo2max` |
 | `weight` | `weight_kg`, `bmi`, `body_fat_pct` |
 
-`source_id` holds the Garmin activity ID for `activity` facts, and `""` (never `NULL`) for daily-aggregate sources — this matters because Postgres unique constraints never match two `NULL`s, so upserts would silently duplicate if `source_id` were left null. Don't change this without checking `pacerai/supabase_sync.py::_row`.
+`source_id` holds the Garmin activity ID for `activity` facts, and `""` for daily-aggregate sources.
 
-## One-time setup (already done for this project)
-
-`supabase/schema.sql` creates both tables — run once via the Supabase SQL editor (PostgREST can't run DDL). `.env` needs `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` (the **secret** key, not publishable/anon — this runs server-side and needs to bypass RLS).
-
-`push-coaching-note` also sends a Telegram message if `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` are set in `.env` (optional — silently skipped otherwise, never blocks the note from saving). See `pacerai/telegram.py`.
+`push-coaching-note` also sends a Telegram message if `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` are set (optional — skipped otherwise). See `pacerai/telegram.py`.
 
 ## Automated sync (local, via launchd)
 
-GitHub Actions was tried first but Garmin appears to block/rate-limit the OAuth login flow from GitHub's shared runner IPs (429 on the OAuth exchange endpoint on the very first real attempt). The daily sync now runs locally instead: `scripts/daily_sync.sh`, scheduled via `launchd` (see `scripts/com.pacerai.dailysync.plist.example`), checks `pacerai last-synced` to avoid double-running, calls `sync-facts` for the gap, then runs a headless Claude Code session (`claude -p`, restricted to the `pacerai` CLI via `--allowedTools`) that only writes a new coaching note if something's actually changed since the last one. Full setup in README "Automated daily sync (local, via launchd)".
-
-`pacerai export-token` / the `GARMIN_TOKEN_<USER>` env-var auth fallback in `auth.py` are no longer used for this but left in place — harmless, generically useful if a headless/CI setup is worth revisiting later (e.g. a residential-IP self-hosted runner).
+`scripts/daily_sync.sh`, scheduled via `launchd` (see `scripts/com.pacerai.dailysync.plist.example`), checks `pacerai last-synced` to avoid double-running, calls `sync-facts` for the gap, then runs a headless agent session that only writes a new coaching note if something's actually changed. Full setup is in the README.
 
 ## Caution
 
-`garmin_facts` and `coaching_notes` are real data once populated — don't run broad/unscoped deletes against them without explicit user confirmation, even for cleanup. Prefer scoping any cleanup query tightly (specific date range, specific test rows) over `WHERE user_name = ...` alone.
+Local fact and note files are real health data once populated. Do not delete them without explicit user confirmation.

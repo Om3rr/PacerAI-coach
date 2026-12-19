@@ -40,6 +40,13 @@ if _USERS_FILE.exists():
         USERS[_name] = cfg
 
 
+def default_user() -> str:
+    """CLI default: the sole users.json profile, otherwise 'me'."""
+    if len(USERS) == 1:
+        return next(iter(USERS))
+    return "me"
+
+
 # Version 2 blobs wrap garminconnect 0.3 `client.dumps()` JSON
 # ({di_token, di_refresh_token, di_client_id}). Version-less blobs wrap a
 # garth.dumps() string from garminconnect 0.2 and cannot be imported.
@@ -139,7 +146,9 @@ def _client_from_di_payload(token_payload: str, display_name: str | None) -> Gar
     return g
 
 
-def get_garmin_client(user: str = "omer") -> Garmin:
+def get_garmin_client(user: str | None = None) -> Garmin:
+    if user is None:
+        user = default_user()
     # 1. Local token store — macOS Keychain, or ~/.pacerai on other systems.
     blob = keychain.load(user)
     if blob:
